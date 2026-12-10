@@ -1,0 +1,395 @@
+"""Dog Island room directory and area-aware relay. No game assets on server."""
+import asyncio
+import base64
+import binascii
+from collections import deque
+from contextlib import suppress
+from dataclasses import dataclass, field
+import json
+import math
+import os
+import secrets
+import time
+import zlib
+
+from aiohttp import web, WSMsgType
+
+PROTOCOL = 1
+GAME = "dog-island-slus21551-v1"
+START_AREA = 4100
+MAX_PLAYERS = 40
+MAX_ROOMS = 256
+TICKET_SECONDS = 120
+RECONNECT_SECONDS = 30
+
+
+def clean_text(value, maximum):
+    if not isinstance(value, str):
+        raise ValueError("Text required")
+    value = " ".join(value.split())
+    # The extracted Latin game font supports these characters. Unsupported
+    # characters are rejected, not replaced with misleading blank glyphs.
+    if not 1 <= len(value) <= maximum or any(not 32 <= ord(c) <= 255 for c in value):
+        raise ValueError(f"Use 1â€“{maximum} supported letters, numbers or punctuation")
+    return value
+
+
+class Bucket:
+    def __init__(self, rate, burst):
+        self.rate, self.burst, self.tokens, self.at = rate, burst, burst, time.monotonic()
+
+    def take(self):
+        now = time.monotonic()
+        self.tokens = min(self.burst, self.tokens + (now - self.at) * self.rate)
+        self.at = now
+        if self.tokens < 1:
+            return False
+        self.tokens -= 1
+        return True
+
+
+@dataclass
+class Player:
+    id: str
+    token: str
+    nickname: str
+    expires: float
+    wire2: bool = False
+    ack_tick: int = 0
+    sent_tick: int = 0
+    moved_at: float = 0.
+    ws: object = None
+    out: object = field(default_factory=lambda: asyncio.Queue(maxsize=64))
+    state: dict = field(default_factory=lambda: dict(area=START_AREA, epoch=0, seq=-1,
+        x=0., y=0., z=0., yaw=0., animation=0, phase=0., visible=False))
+    move_limit: object = field(default_factory=lambda: Bucket(30, 60))
+    chat_limit: object = field(default_factory=lambda: Bucket(1, 4))
+
+    def public(self):
+        state = dict(self.state)
+        state["visible"] = state["visible"] and time.monotonic() - self.moved_at < 3
+        return dict(id=self.id, nickname=self.nickname, **state)
+
+
+@dataclass
+class Room:
+    id: str
+    code: str
+    name: str
+    public: bool
+    maximum: int
+    host: str = ""
+    players: dict = field(default_factory=dict)
+    history: object = field(default_factory=lambda: deque(maxlen=200))
+    chat_seq: int = 0
+
+    def listing(self):
+        return dict(id=self.id, name=self.name, players=len(self.players), maximum=self.maximum)
+
+
+class Service:
+    def __init__(self):
+        self.rooms, self.codes, self.tokens, self.requests = {}, {}, {}, {}
+
+    def enqueue(self, player, message):
+        if player.ws is None:
+            return
+        try:
+            player.out.put_nowait(message)
+        except asyncio.QueueFull:
+            # Slow clients cannot build an unbounded queue or stall their room.
+            if not player.ws.closed:
+                asyncio.create_task(player.ws.close(code=1013, message=b"Connection too slow"))
+
+    def broadcast(self, room, message):
+        for p in room.players.values():
+            self.enqueue(p, message)
+
+    def reserve(self, room, nickname):
+        if len(room.players) >= room.maximum:
+            raise web.HTTPConflict(text="Room is full")
+        p = Player(secrets.token_hex(8), secrets.token_urlsafe(32), nickname,
+                   time.monotonic() + TICKET_SECONDS)
+        room.players[p.id] = p
+        self.tokens[p.token] = (room, p)
+        if not room.host:
+            room.host = p.id
+        return dict(protocol=PROTOCOL, room=room.listing(), code=room.code,
+                    player=p.id, token=p.token, start_area=START_AREA, expires_in=TICKET_SECONDS)
+
+    def remove(self, room, p):
+        room.players.pop(p.id, None)
+        self.tokens.pop(p.token, None)
+        if not room.players:
+            self.rooms.pop(room.id, None)
+            self.codes.pop(room.code, None)
+            return
+        if room.host == p.id:
+            room.host = next(iter(room.players))
+        self.broadcast(room, dict(type="left", player=p.id, host=room.host))
+
+    def reap(self):
+        now = time.monotonic()
+        for room in list(self.rooms.values()):
+            for p in list(room.players.values()):
+                if p.ws is None and p.expires < now:
+                    self.remove(room, p)
+        self.requests = {k: v for k, v in self.requests.items() if now - v.at < 120}
+
+    async def body(self, request):
+        data = await request.json()
+        if not isinstance(data, dict) or data.get("protocol") != PROTOCOL or data.get("game") != GAME:
+            raise web.HTTPConflict(text="Incompatible game or multiplayer version")
+        return data
+
+    async def list_rooms(self, request):
+        self.reap()
+        return web.json_response(dict(protocol=PROTOCOL, rooms=[r.listing()
+            for r in self.rooms.values() if r.public]))
+
+    async def create(self, request):
+        data = await self.body(request)
+        nickname = clean_text(data.get("nickname"), 24)
+        name = clean_text(data.get("name", nickname + "'s room"), 40)
+        maximum = data.get("maximum", 8)
+        public = data.get("public", True)
+        if type(maximum) is not int or not 2 <= maximum <= MAX_PLAYERS or type(public) is not bool:
+            raise ValueError("Room size must be 2â€“40 and visibility must be public or private")
+        self.reap()
+        if len(self.rooms) >= MAX_ROOMS:
+            raise web.HTTPServiceUnavailable(text="Room service is full")
+        while True:
+            code = f"{secrets.randbelow(1000000):06d}"
+            if code not in self.codes:
+                break
+        room = Room(secrets.token_hex(12), code, name, public, maximum)
+        self.rooms[room.id] = room
+        self.codes[code] = room
+        return web.json_response(self.reserve(room, nickname), status=201)
+
+    async def join(self, request):
+        data = await self.body(request)
+        nickname = clean_text(data.get("nickname"), 24)
+        self.reap()
+        if data.get("quick") is True:
+            room = next((r for r in self.rooms.values() if r.public and len(r.players) < r.maximum), None)
+        elif "code" in data:
+            code = data["code"]
+            if not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isdigit():
+                raise ValueError("Enter a six-digit room code")
+            room = self.codes.get(code)
+        else:
+            room = self.rooms.get(data.get("room", ""))
+            if room and not room.public:
+                room = None
+        if room is None:
+            raise web.HTTPNotFound(text="No matching room is available")
+        return web.json_response(self.reserve(room, nickname))
+
+    def session(self, request):
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer ") or auth[7:] not in self.tokens:
+            raise web.HTTPUnauthorized(text="Room session expired")
+        room, p = self.tokens[auth[7:]]
+        if p.ws is None and p.expires < time.monotonic():
+            self.remove(room, p)
+            raise web.HTTPUnauthorized(text="Room session expired")
+        return room, p
+
+    async def leave(self, request):
+        room, p = self.session(request)
+        if p.ws is not None:
+            await p.ws.close(code=1000, message=b"Left room")
+        self.remove(room, p)
+        return web.json_response(dict(ok=True))
+
+    def move(self, p, data):
+        if not p.move_limit.take():
+            return
+        ack = data.get("state_ack", 0)
+        if type(ack) is int and 0 <= ack <= p.sent_tick:
+            p.ack_tick = max(p.ack_tick, ack)
+        area, epoch, seq = data.get("area"), data.get("epoch"), data.get("seq")
+        if type(area) is not int or not 1000 <= area <= 5400:
+            raise ValueError("Invalid area")
+        if type(epoch) is not int or not 0 <= epoch <= 0x7fffffff:
+            raise ValueError("Invalid area revision")
+        if type(seq) is not int or not 0 <= seq <= 0x7fffffff:
+            raise ValueError("Invalid movement sequence")
+        # Stage revision prevents delayed packets from putting a dog back into
+        # its previous area. IDs and nicknames always come from the session.
+        if epoch < p.state["epoch"] or seq <= p.state["seq"]:
+            return
+        if area != p.state["area"] and epoch <= p.state["epoch"]:
+            return
+        values = {}
+        for key, limit in (("x", 1e6), ("y", 1e6), ("z", 1e6), ("yaw", 100), ("phase", 1e6)):
+            value = data.get(key)
+            if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > limit:
+                raise ValueError("Invalid movement value")
+            values[key] = float(value)
+        for key, default in (("head_x", 0.), ("head_y", -55.), ("head_z", 0.)):
+            value = data.get(key, default)
+            if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > 500:
+                raise ValueError("Invalid head anchor")
+            values[key] = float(value)
+        animation, visible = data.get("animation"), data.get("visible", True)
+        if type(animation) is not int or not 0 <= animation <= 65535 or type(visible) is not bool:
+            raise ValueError("Invalid animation or visibility")
+        pose = data.get("pose", p.state.get("pose", ""))
+        if not isinstance(pose, str) or len(pose) > 4096:
+            raise ValueError("Invalid pose")
+        try:
+            decoded = base64.b64decode(pose, validate=True)
+        except (ValueError, binascii.Error):
+            raise ValueError("Invalid pose")
+        if len(decoded) % 24 or len(decoded) > 128 * 24:
+            raise ValueError("Invalid pose size")
+        p.state = dict(area=area, epoch=epoch, seq=seq, animation=animation, visible=visible, pose=pose, **values)
+        p.moved_at = time.monotonic()
+
+    def chat(self, room, p, data):
+        if not p.chat_limit.take():
+            self.enqueue(p, dict(type="error", message="Please wait before sending another message"))
+            return
+        text = clean_text(data.get("text"), 240)
+        room.chat_seq += 1
+        message = dict(type="chat", id=room.chat_seq, player=p.id, nickname=p.nickname,
+                       text=text, area=p.state["area"], time=int(time.time() * 1000))
+        room.history.append(message)
+        self.broadcast(room, message)
+
+    async def socket(self, request):
+        room, p = self.session(request)
+        if p.ws is not None:
+            raise web.HTTPConflict(text="Session already connected")
+        ws = web.WebSocketResponse(heartbeat=15, max_msg_size=8192, compress=False)
+        await ws.prepare(request)
+        p.ws = ws
+        p.wire2 = request.query.get("wire") == "2"
+        p.ack_tick = p.sent_tick = 0
+        p.out = asyncio.Queue(maxsize=64)
+        p.expires = float("inf")
+        self.enqueue(p, dict(type="welcome", protocol=PROTOCOL, player=p.id,
+            code=room.code, room=room.listing(), host=room.host,
+            members=[dict(id=x.id, nickname=x.nickname) for x in room.players.values()],
+            history=list(room.history)))
+        self.broadcast(room, dict(type="joined", player=p.id, nickname=p.nickname))
+
+        async def send():
+            while True:
+                message = await p.out.get()
+                try:
+                    if p.wire2:
+                        raw = json.dumps(message, separators=(',', ':')).encode('utf-8')
+                        packed = zlib.compressobj(level=3, wbits=-15)
+                        await asyncio.wait_for(ws.send_bytes(b'DI02' + packed.compress(raw) + packed.flush()), timeout=3)
+                    else:
+                        await asyncio.wait_for(ws.send_json(message), timeout=3)
+                except (ConnectionError, asyncio.TimeoutError):
+                    await ws.close(code=1013, message=b'Connection too slow')
+                    return
+
+        writer = asyncio.create_task(send())
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    if msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
+                        break
+                    await ws.close(code=1003, message=b"Text protocol required")
+                    break
+                try:
+                    data = json.loads(msg.data)
+                    if not isinstance(data, dict):
+                        raise ValueError("Object required")
+                    if data.get("type") == "move":
+                        self.move(p, data)
+                    elif data.get("type") == "chat":
+                        self.chat(room, p, data)
+                    elif data.get("type") == "ping":
+                        self.enqueue(p, dict(type="pong", time=int(time.time() * 1000)))
+                    else:
+                        raise ValueError("Unknown message")
+                except (ValueError, TypeError):
+                    await ws.close(code=1008, message=b"Invalid message")
+                    break
+        finally:
+            writer.cancel()
+            with suppress(asyncio.CancelledError, ConnectionError, asyncio.TimeoutError):
+                await writer
+            p.ws = None
+            p.state["visible"] = False
+            p.expires = time.monotonic() + RECONNECT_SECONDS
+            self.broadcast(room, dict(type="disconnected", player=p.id))
+        return ws
+
+    async def ticks(self):
+        tick = 0
+        while True:
+            tick += 1
+            for room in list(self.rooms.values()):
+                for p in room.players.values():
+                    if p.ws is None or p.out.qsize() > 0 or (p.wire2 and p.sent_tick > p.ack_tick):
+                        continue
+                    # A full area snapshot makes departures and teleports
+                    # unambiguous. Remote dogs never cross room boundaries.
+                    p.sent_tick = tick
+                    self.enqueue(p, dict(type="state", tick=tick, ack=p.state["seq"], area=p.state["area"],
+                        players=[x.public() for x in room.players.values()
+                                 if x.id != p.id and x.ws is not None and x.state["visible"]
+                                 and x.state["area"] == p.state["area"]]))
+            if tick % 20 == 0:
+                self.reap()
+            await asyncio.sleep(.1)
+
+
+SERVICE = web.AppKey("service", Service)
+
+
+def make_app():
+    service = Service()
+
+    @web.middleware
+    async def limits(request, handler):
+        key = request.remote or "unknown"
+        if key not in service.requests and len(service.requests) >= 10000:
+            raise web.HTTPServiceUnavailable(text="Please try again later")
+        bucket = service.requests.setdefault(key, Bucket(2, 120))
+        if not bucket.take():
+            raise web.HTTPTooManyRequests(text="Too many requests")
+        try:
+            response = await handler(request)
+        except (ValueError, TypeError, json.JSONDecodeError):
+            raise web.HTTPBadRequest(text="Invalid request")
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    app = web.Application(client_max_size=4096, middlewares=[limits])
+    app[SERVICE] = service
+    async def health(request):
+        return web.json_response(dict(ok=True, protocol=PROTOCOL))
+    app.router.add_get("/health", health)
+    app.router.add_get("/v1/rooms", service.list_rooms)
+    app.router.add_post("/v1/rooms", service.create)
+    app.router.add_post("/v1/join", service.join)
+    app.router.add_post("/v1/leave", service.leave)
+    app.router.add_get("/v1/connect", service.socket)
+
+    async def lifecycle(app):
+        task = asyncio.create_task(service.ticks())
+        yield
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        for room in list(service.rooms.values()):
+            for p in list(room.players.values()):
+                if p.ws is not None:
+                    await p.ws.close(code=1001, message=b"Server shutting down")
+
+    app.cleanup_ctx.append(lifecycle)
+    return app
+
+
+if __name__ == "__main__":
+    web.run_app(make_app(), host=os.environ.get("DOG_BIND", "127.0.0.1"),
+                port=int(os.environ.get("PORT", "8765")), access_log=None)
