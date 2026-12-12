@@ -34,6 +34,9 @@ def clean_text(value, maximum):
     return value
 
 
+COSMETIC_IDS = frozenset([-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 1000, 1001, 1002, 1003, 1004, 1005, 1100, 1101, 1102, 1103, 1104, 1105, 1106, 1107, 1108, 1200, 1201, 1202, 1203, 1204, 1205, 1206, 1207, 2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027, 2028, 2029, 2030, 2031, 2032, 2033, 2034, 2035, 2036, 2037, 2038, 2100, 2101, 2102, 2103, 2104, 2105, 2106, 2107, 2108, 2109, 2110, 2111, 2112, 2113, 2114, 2115, 2116, 2117, 2118, 2119, 2120, 2121, 2122, 2123, 2200, 2201, 2202, 2204, 2205, 2206, 2207, 2208, 2209, 2210, 2211, 2212, 2213])
+
+
 class Bucket:
     def __init__(self, rate, burst):
         self.rate, self.burst, self.tokens, self.at = rate, burst, burst, time.monotonic()
@@ -245,7 +248,50 @@ class Service:
             raise ValueError("Invalid pose")
         if len(decoded) % 24 or len(decoded) > 128 * 24:
             raise ValueError("Invalid pose size")
-        p.state = dict(area=area, epoch=epoch, seq=seq, animation=animation, visible=visible, pose=pose, **values)
+        # Optional appearance extension: old clients remain supported. Never retain
+        # matrices from a different model when only an identity update arrives.
+        appearance = data.get("appearance", p.state.get("appearance"))
+        extra = {}
+        if appearance is not None:
+            if not isinstance(appearance, dict):
+                raise ValueError("Invalid appearance")
+            model, coat, items = appearance.get("model"), appearance.get("coat"), appearance.get("items")
+            if type(model) is not int or not 1 <= model <= 48 or type(coat) is not int or not 0 <= coat <= 3:
+                raise ValueError("Invalid breed or coat")
+            if not isinstance(items, list) or len(items) != 3 or any(type(x) is not int or x not in COSMETIC_IDS for x in items):
+                raise ValueError("Invalid cosmetics")
+            appearance = dict(model=model, coat=coat, items=list(items))
+            same = appearance == p.state.get("appearance")
+            def matrix_field(key, maximum):
+                value = data.get(key, p.state.get(key, "") if same else "")
+                if not isinstance(value, str) or len(value) > maximum * 32:
+                    raise ValueError("Invalid appearance matrices")
+                try:
+                    raw = base64.b64decode(value, validate=True)
+                except (ValueError, binascii.Error):
+                    raise ValueError("Invalid appearance matrices")
+                if len(raw) % 24 or len(raw) > maximum * 24:
+                    raise ValueError("Invalid appearance matrix size")
+                return value, len(raw)
+            world, world_size = matrix_field("world_pose", 128)
+            if world_size and world_size != len(decoded):
+                raise ValueError("Mismatched body matrices")
+            item_poses = data.get("item_poses", p.state.get("item_poses", ["", "", ""]) if same else ["", "", ""])
+            if not isinstance(item_poses, list) or len(item_poses) != 3:
+                raise ValueError("Invalid accessory poses")
+            checked = []
+            for item, value in zip(items, item_poses):
+                if not isinstance(value, str) or len(value) > 4096:
+                    raise ValueError("Invalid accessory pose")
+                try:
+                    raw = base64.b64decode(value, validate=True)
+                except (ValueError, binascii.Error):
+                    raise ValueError("Invalid accessory pose")
+                if len(raw) % 48 or len(raw) > 128 * 24 or (item == -1 and raw):
+                    raise ValueError("Invalid accessory matrix size")
+                checked.append(value)
+            extra = dict(appearance=appearance, world_pose=world, item_poses=checked)
+        p.state = dict(area=area, epoch=epoch, seq=seq, animation=animation, visible=visible, pose=pose, **values, **extra)
         p.moved_at = time.monotonic()
 
     def chat(self, room, p, data):
@@ -263,7 +309,7 @@ class Service:
         room, p = self.session(request)
         if p.ws is not None:
             raise web.HTTPConflict(text="Session already connected")
-        ws = web.WebSocketResponse(heartbeat=15, max_msg_size=8192, compress=False)
+        ws = web.WebSocketResponse(heartbeat=15, max_msg_size=32768, compress=False)
         await ws.prepare(request)
         p.ws = ws
         p.wire2 = request.query.get("wire") == "2"
@@ -393,3 +439,4 @@ def make_app():
 if __name__ == "__main__":
     web.run_app(make_app(), host=os.environ.get("DOG_BIND", "127.0.0.1"),
                 port=int(os.environ.get("PORT", "8765")), access_log=None)
+
