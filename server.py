@@ -63,6 +63,10 @@ class Player:
     heard: dict = field(default_factory=dict)
     ack_tick: int = 0
     sent_tick: int = 0
+    sent_at: float = 0.
+    ping_ms: int = -1
+    roster_at: float = 0.
+    wants_roster: bool = False
     moved_at: float = 0.
     ws: object = None
     out: object = field(default_factory=lambda: asyncio.Queue(maxsize=64))
@@ -215,7 +219,11 @@ class Service:
             return
         ack = data.get("state_ack", 0)
         if type(ack) is int and 0 <= ack <= p.sent_tick:
+            if p.sent_at and ack == p.sent_tick and ack > p.ack_tick:
+                sample = max(1, round((time.monotonic() - p.sent_at) * 1000))
+                p.ping_ms = sample if p.ping_ms < 0 else round((3*p.ping_ms + sample)/4)
             p.ack_tick = max(p.ack_tick, ack)
+        p.wants_roster = data.get("roster") is True
         area, epoch, seq = data.get("area"), data.get("epoch"), data.get("seq")
         if type(area) is not int or not 1000 <= area <= 5400:
             raise ValueError("Invalid area")
@@ -347,6 +355,8 @@ class Service:
         p.ws = ws
         p.wire2 = request.query.get("wire") == "2"
         p.ack_tick = p.sent_tick = 0
+        p.roster_at = p.sent_at = 0.
+        p.ping_ms = -1
         p.out = asyncio.Queue(maxsize=64)
         p.expires = float("inf")
         self.enqueue(p, dict(type="welcome", proximity=1, protocol=PROTOCOL, player=p.id,
@@ -415,6 +425,12 @@ class Service:
                     # A full area snapshot makes departures and teleports
                     # unambiguous. Remote dogs never cross room boundaries.
                     p.sent_tick = tick
+                    p.sent_at = time.monotonic()
+                    if p.wants_roster and p.sent_at >= p.roster_at:
+                        p.roster_at = p.sent_at + 1
+                        self.enqueue(p, dict(type="roster", members=[
+                            dict(id=x.id, nickname=x.nickname, ping=x.ping_ms)
+                            for x in room.players.values() if x.ws is not None]))
                     self.enqueue(p, dict(type="state", voices=self.nearby(room,p), tick=tick, ack=p.state["seq"], area=p.state["area"],
                         players=[x.public() for x in room.players.values()
                                  if x.id != p.id and x.ws is not None and x.state["visible"]
