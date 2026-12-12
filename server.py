@@ -58,6 +58,9 @@ class Player:
     nickname: str
     expires: float
     wire2: bool = False
+    listening: bool = False
+    speech: str = ""
+    heard: dict = field(default_factory=dict)
     ack_tick: int = 0
     sent_tick: int = 0
     moved_at: float = 0.
@@ -129,6 +132,7 @@ class Service:
             return
         if room.host == p.id:
             room.host = next(iter(room.players))
+        for peer in room.players.values():peer.heard.pop(p.id,None)
         self.broadcast(room, dict(type="left", player=p.id, host=room.host))
 
     def reap(self):
@@ -291,8 +295,37 @@ class Service:
                     raise ValueError("Invalid accessory matrix size")
                 checked.append(value)
             extra = dict(appearance=appearance, world_pose=world, item_poses=checked)
+        # One ephemeral 100ms mono packet per movement. Never put audio into public state or history.
+        p.listening = data.get("listen") is True
+        audio = data.get("speech", "")
+        p.speech = ""
+        if visible and p.listening and isinstance(audio, str) and len(audio)==2136:
+            try:
+                if len(base64.b64decode(audio, validate=True))==1600:
+                    p.speech = audio
+            except ValueError:
+                pass
         p.state = dict(area=area, epoch=epoch, seq=seq, animation=animation, visible=visible, pose=pose, **values, **extra)
         p.moved_at = time.monotonic()
+
+    def nearby(self,room,p):
+        now=time.monotonic()
+        if not p.listening or not p.state["visible"] or now-p.moved_at>.5:
+            return []
+        peers=[]
+        for x in room.players.values():
+            if x is p or x.ws is None or not x.speech or not x.state["visible"] or now-x.moved_at>.25:
+                continue
+            if x.state["area"]!=p.state["area"] or p.heard.get(x.id)==x.state["seq"]:
+                continue
+            distance=math.sqrt(sum((x.state[k]-p.state[k])**2 for k in ("x","y","z")))
+            if distance<1000:
+                peers.append((distance,x))
+        result=[]
+        for distance,x in sorted(peers,key=lambda pair:pair[0])[:6]:
+            p.heard[x.id]=x.state["seq"]
+            result.append(dict(player=x.id,audio=x.speech,gain=min(1.,(1000-distance)/800)))
+        return result
 
     def chat(self, room, p, data):
         if not p.chat_limit.take():
@@ -316,7 +349,7 @@ class Service:
         p.ack_tick = p.sent_tick = 0
         p.out = asyncio.Queue(maxsize=64)
         p.expires = float("inf")
-        self.enqueue(p, dict(type="welcome", protocol=PROTOCOL, player=p.id,
+        self.enqueue(p, dict(type="welcome", proximity=1, protocol=PROTOCOL, player=p.id,
             code=room.code, room=room.listing(), host=room.host,
             members=[dict(id=x.id, nickname=x.nickname) for x in room.players.values()],
             history=list(room.history)))
@@ -364,6 +397,8 @@ class Service:
             with suppress(asyncio.CancelledError, ConnectionError, asyncio.TimeoutError):
                 await writer
             p.ws = None
+            p.speech = ""
+            p.listening = False
             p.state["visible"] = False
             p.expires = time.monotonic() + RECONNECT_SECONDS
             self.broadcast(room, dict(type="disconnected", player=p.id))
@@ -380,7 +415,7 @@ class Service:
                     # A full area snapshot makes departures and teleports
                     # unambiguous. Remote dogs never cross room boundaries.
                     p.sent_tick = tick
-                    self.enqueue(p, dict(type="state", tick=tick, ack=p.state["seq"], area=p.state["area"],
+                    self.enqueue(p, dict(type="state", voices=self.nearby(room,p), tick=tick, ack=p.state["seq"], area=p.state["area"],
                         players=[x.public() for x in room.players.values()
                                  if x.id != p.id and x.ws is not None and x.state["visible"]
                                  and x.state["area"] == p.state["area"]]))
@@ -439,4 +474,3 @@ def make_app():
 if __name__ == "__main__":
     web.run_app(make_app(), host=os.environ.get("DOG_BIND", "127.0.0.1"),
                 port=int(os.environ.get("PORT", "8765")), access_log=None)
-
