@@ -18,26 +18,26 @@ from aiohttp import web, WSMsgType
 
 HUNT_WAIT,HUNT_TIME=30,300
 SITE_HASH={1000: '8e6b799c8450b2c0bf55b417',
-    1100: '5752dcd3ca21c2a44e2766a8',
-    1200: 'c34e116319f8e2423eebee55',
-    1300: '220fcc6b04b12b7cff541f30',
-    1400: '7e8a0f67dd814d1085c545e4',
-    1500: 'b7533fd3e0ab6a953afb4aac',
+    1100: 'f3605740e8cfd2f6f5b2dc8f',
+    1200: 'a24c7d61a74427a1876f330f',
+    1300: 'af6cd0e662e8a095154e473c',
+    1400: '9e6e55e5f4ee82eb92c66f1d',
+    1500: '24efd017e0bde1ee8bbf4a9e',
     1501: 'ad1235be5f39d3da4f22f9b4',
-    1502: '91af921467fada250698569a',
+    1502: '2dd22ad31010e02fe8642ba0',
     1600: '07a9bf796c41cdd62e19ae33',
     1700: 'c8278c4b140f38ff1a473493',
-    1800: 'ceb4cd0b1215a3e8e7e26b25',
+    1800: '924de7db3f0e2ab26956fabc',
     1900: 'f07b564085b896243e3c0662',
-    2000: '2ea815a40f316fe721b64b5d',
-    2100: 'ea348bc31f996e602af04288',
-    2200: '34f782d78abb7c8a0933dda8',
-    2301: '6593a8d9d7a384200b1dd89b',
-    2302: '7f0211872790dd474fd95307',
+    2000: '3985ab00f31ed4c9cab9ba41',
+    2100: '48bfd76a59711596787de01f',
+    2200: 'a0a053703e258001a1990f24',
+    2301: 'b1ad35ad67aadeda85821cad',
+    2302: '8c769de58f39e157d08d49c2',
     2400: '8f41fe04953c0eedca415157',
-    2500: '641d23ac7146dbe5c147c085',
-    2600: 'bc9f917c15dda720da45a5b8',
-    2601: '7ceae4defec4e3333aabe80d',
+    2500: '80ee0d63d16cfcf20392dd9c',
+    2600: '87baa41caee86b16b67ab117',
+    2601: 'da8de47dc9aed6b0848a8ba9',
     2800: '55c8319f1fb7c86b934514e0'}
 PROTOCOL = 1
 GAME = "dog-island-slus21551-v1"
@@ -55,7 +55,7 @@ def clean_text(value, maximum):
     # The extracted Latin game font supports these characters. Unsupported
     # characters are rejected, not replaced with misleading blank glyphs.
     if not 1 <= len(value) <= maximum or any(not 32 <= ord(c) <= 255 for c in value):
-        raise ValueError(f"Use 1â€“{maximum} supported letters, numbers or punctuation")
+        raise ValueError(f"Use 1Ã¢â‚¬â€œ{maximum} supported letters, numbers or punctuation")
     return value
 
 
@@ -231,7 +231,7 @@ class Service:
         maximum = data.get("maximum", 8)
         public = data.get("public", True)
         if type(maximum) is not int or not 2 <= maximum <= MAX_PLAYERS or type(public) is not bool:
-            raise ValueError("Room size must be 2â€“40 and visibility must be public or private")
+            raise ValueError("Room size must be 2Ã¢â‚¬â€œ40 and visibility must be public or private")
         self.reap()
         if len(self.rooms) >= MAX_ROOMS:
             raise web.HTTPServiceUnavailable(text="Room service is full")
@@ -319,6 +319,8 @@ class Service:
         if not h or data.get("round")!=h["round"]:return notice("This invitation has expired.")
         if cmd=="join":
             if "goal" in h:return notice("The hunt has already started.")
+            if data.get("sites")!=h["sites"]:
+                return notice("Update your game to join this treasure map.")
             if data.get("spots",h["spots"])!=h["spots"]:
                 return notice("Walk to the host's part of this area before joining.")
             h["players"].add(p.id)
