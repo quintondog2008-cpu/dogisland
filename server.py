@@ -1,5 +1,7 @@
 """Dog Island room directory and area-aware relay. No game assets on server."""
 import asyncio
+import hashlib
+import re
 import base64
 import binascii
 from collections import deque
@@ -57,6 +59,9 @@ class Player:
     token: str
     nickname: str
     expires: float
+    profile: str = ""
+    friends: tuple = ()
+    fishing_at: float = 0.
     wire2: bool = False
     listening: bool = False
     speech: str = ""
@@ -92,6 +97,7 @@ class Room:
     players: dict = field(default_factory=dict)
     history: object = field(default_factory=lambda: deque(maxlen=200))
     chat_seq: int = 0
+    bans: set = field(default_factory=set)
 
     def listing(self):
         return dict(id=self.id, name=self.name, players=len(self.players), maximum=self.maximum)
@@ -115,11 +121,42 @@ class Service:
         for p in room.players.values():
             self.enqueue(p, message)
 
-    def reserve(self, room, nickname):
+    @staticmethod
+    def identity(data):
+        key = data.get("profile", "")
+        friends = data.get("friends", [])
+        if not isinstance(key, str) or (key and not re.fullmatch("[0-9a-f]{64}", key)):
+            raise ValueError("Invalid profile")
+        if not isinstance(friends, list) or len(friends)>100 or not all(
+                isinstance(f,str) and re.fullmatch("[A-F0-9]{16}",f) for f in friends):
+            raise ValueError("Invalid friend list")
+        code = hashlib.sha256(key.encode()).hexdigest()[:16].upper() if key else ""
+        return code, tuple(friends) if key else ()
+
+    def find_friends(self, profile, friends):
+        if not profile:
+            return
+        for room in self.rooms.values():
+            if not room.public or profile in room.bans:
+                continue
+            for peer in room.players.values():
+                if peer.ws is not None and profile in peer.friends and peer.profile in friends:
+                    yield room, peer
+
+    async def friends_online(self, request):
+        identity = self.identity(await self.body(request))
+        return web.json_response(dict(online=[dict(code=p.profile,nickname=p.nickname,room=r.listing())
+            for r,p in self.find_friends(*identity)]))
+
+    def reserve(self, room, nickname, identity=("",())):
+        profile, friends = identity
+        if (profile or "guest:"+nickname.casefold()) in room.bans:
+            raise web.HTTPForbidden(text="Banned from this room")
         if len(room.players) >= room.maximum:
             raise web.HTTPConflict(text="Room is full")
         p = Player(secrets.token_hex(8), secrets.token_urlsafe(32), nickname,
                    time.monotonic() + TICKET_SECONDS)
+        p.profile, p.friends = profile, friends
         room.players[p.id] = p
         self.tokens[p.token] = (room, p)
         if not room.host:
@@ -161,6 +198,7 @@ class Service:
     async def create(self, request):
         data = await self.body(request)
         nickname = clean_text(data.get("nickname"), 24)
+        identity = self.identity(data)
         name = clean_text(data.get("name", nickname + "'s room"), 40)
         maximum = data.get("maximum", 8)
         public = data.get("public", True)
@@ -176,14 +214,18 @@ class Service:
         room = Room(secrets.token_hex(12), code, name, public, maximum)
         self.rooms[room.id] = room
         self.codes[code] = room
-        return web.json_response(self.reserve(room, nickname), status=201)
+        return web.json_response(self.reserve(room, nickname, identity), status=201)
 
     async def join(self, request):
         data = await self.body(request)
         nickname = clean_text(data.get("nickname"), 24)
+        identity = self.identity(data)
         self.reap()
-        if data.get("quick") is True:
-            room = next((r for r in self.rooms.values() if r.public and len(r.players) < r.maximum), None)
+        if "friend" in data:
+            room = next((r for r,p in self.find_friends(*identity)
+                         if p.profile==data["friend"] and r.id==data.get("room")),None)
+        elif data.get("quick") is True:
+            room = next((r for r in self.rooms.values() if r.public and len(r.players) < r.maximum and (identity[0] or "guest:"+nickname.casefold()) not in r.bans), None)
         elif "code" in data:
             code = data["code"]
             if not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isdigit():
@@ -195,7 +237,7 @@ class Service:
                 room = None
         if room is None:
             raise web.HTTPNotFound(text="No matching room is available")
-        return web.json_response(self.reserve(room, nickname))
+        return web.json_response(self.reserve(room, nickname, identity))
 
     def session(self, request):
         auth = request.headers.get("Authorization", "")
@@ -315,6 +357,8 @@ class Service:
                 pass
         p.state = dict(area=area, epoch=epoch, seq=seq, animation=animation, visible=visible, pose=pose, **values, **extra)
         p.moved_at = time.monotonic()
+        if visible and 100 <= animation <= 116:
+            p.fishing_at = p.moved_at
 
     def nearby(self,room,p):
         now=time.monotonic()
@@ -346,12 +390,43 @@ class Service:
         room.history.append(message)
         self.broadcast(room, message)
 
+    async def moderate(self, room, sender, data):
+        target_id = data.get("target")
+        target = room.players.get(target_id) if isinstance(target_id,str) else None
+        if sender.id!=room.host or not target or target is sender:
+            self.enqueue(sender,dict(type="error",message="Only the room host can remove another player."))
+            return
+        ban = data["type"]=="ban"
+        if ban:
+            room.bans.add(target.profile or "guest:"+target.nickname.casefold())
+        self.remove(room,target)
+        if target.ws is not None:
+            # Let the socket's own writer finish queued messages and close cleanly.
+            self.enqueue(target,dict(type="removed",reason="Banned" if ban else "Kicked"))
+
+
+    def caught(self,room,p,data):
+        fish=data.get("fish")
+        if type(fish)!=int or not 5001<=fish<=5050 or not p.fishing_at or time.monotonic()-p.fishing_at>5:
+            return
+        p.fishing_at=0.
+        if not p.chat_limit.take():
+            return
+        room.chat_seq+=1
+        msg=dict(type="chat",id=room.chat_seq,player=p.id,nickname=p.nickname,
+                 text="Caught a fish!",fish=fish,area=p.state["area"],time=int(time.time()*1000))
+        room.history.append(msg)
+        self.broadcast(room,msg)
+
     async def socket(self, request):
         room, p = self.session(request)
         if p.ws is not None:
             raise web.HTTPConflict(text="Session already connected")
         ws = web.WebSocketResponse(heartbeat=15, max_msg_size=32768, compress=False)
         await ws.prepare(request)
+        if self.tokens.get(p.token) is None or p.ws is not None:
+            await ws.close(code=4002,message=b"Session no longer available")
+            return ws
         p.ws = ws
         p.wire2 = request.query.get("wire") == "2"
         p.ack_tick = p.sent_tick = 0
@@ -375,6 +450,9 @@ class Service:
                         await asyncio.wait_for(ws.send_bytes(b'DI02' + packed.compress(raw) + packed.flush()), timeout=3)
                     else:
                         await asyncio.wait_for(ws.send_json(message), timeout=3)
+                    if message["type"]=="removed":
+                        await ws.close(code=4003 if message["reason"]=="Banned" else 4002)
+                        return
                 except (ConnectionError, asyncio.TimeoutError):
                     await ws.close(code=1013, message=b'Connection too slow')
                     return
@@ -391,7 +469,13 @@ class Service:
                     data = json.loads(msg.data)
                     if not isinstance(data, dict):
                         raise ValueError("Object required")
-                    if data.get("type") == "move":
+                    if p.id not in room.players:
+                        continue
+                    if data.get("type") in ("kick","ban"):
+                        await self.moderate(room,p,data)
+                    elif data.get("type")=="caught":
+                        self.caught(room,p,data)
+                    elif data.get("type") == "move":
                         self.move(p, data)
                     elif data.get("type") == "chat":
                         self.chat(room, p, data)
@@ -428,7 +512,7 @@ class Service:
                     p.sent_at = time.monotonic()
                     if p.wants_roster and p.sent_at >= p.roster_at:
                         p.roster_at = p.sent_at + 1
-                        self.enqueue(p, dict(type="roster", members=[
+                        self.enqueue(p, dict(type="roster", host=room.host, clock=int(time.time())%86400, members=[
                             dict(id=x.id, nickname=x.nickname, ping=x.ping_ms)
                             for x in room.players.values() if x.ws is not None]))
                     self.enqueue(p, dict(type="state", voices=self.nearby(room,p), tick=tick, ack=p.state["seq"], area=p.state["area"],
@@ -469,6 +553,7 @@ def make_app():
     app.router.add_get("/v1/rooms", service.list_rooms)
     app.router.add_post("/v1/rooms", service.create)
     app.router.add_post("/v1/join", service.join)
+    app.router.add_post("/v1/friends", service.friends_online)
     app.router.add_post("/v1/leave", service.leave)
     app.router.add_get("/v1/connect", service.socket)
 
