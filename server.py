@@ -309,7 +309,7 @@ class Service:
             if hashlib.sha256(json.dumps(sites,separators=(',',':')).encode()).hexdigest()[:24]!=SITE_HASH[area]:
                 return notice("Update your game to use this treasure map.")
             spots=data.get("spots",list(range(len(sites))))
-            if not isinstance(spots,list) or not spots or len(spots)>len(sites) or any(type(i)!=int or not 0<=i<len(sites) for i in spots):
+            if not isinstance(spots,list) or not spots or len(spots)>len(sites) or any(type(i)!=int or not 0<=i<len(sites) for i in spots) or len(set(spots))!=len(spots):
                 return notice("No reachable treasure on this trail.")
             if not p.start_limit.take():return notice("Wait a minute before starting another hunt.")
             h=room.hunts[area]=dict(players={p.id},sites=sites,spots=spots,found=set(),deadline=now+HUNT_WAIT,
@@ -377,7 +377,12 @@ class Service:
                 continue
             sites=h["sites"]
             goal=h["goal"]=secrets.choice(sorted(set(sites[i][0] for i in h["spots"])))
-            start=max(h["spots"],key=lambda i:min((sites[i][1]-x)**2+(sites[i][3]-z)**2 for it,x,y,z in sites if it==goal))
+            # Everyone gets the same single winning spot. The client hides
+            # other copies of this item using its existing active-site mask.
+            winner=secrets.choice([i for i in h["spots"] if sites[i][0]==goal])
+            h["spots"]=[i for i in h["spots"] if sites[i][0]!=goal or i==winner]
+            _,x,_,z=sites[winner]
+            start=max(h["spots"],key=lambda i:(sites[i][1]-x)**2+(sites[i][3]-z)**2)
             h["deadline"]=now+HUNT_TIME
             for pid in h["seen"]:
                 if pid in room.players:
@@ -701,7 +706,7 @@ def make_app():
     app = web.Application(client_max_size=4096, middlewares=[limits])
     app[SERVICE] = service
     async def health(request):
-        return web.json_response(dict(ok=True, protocol=PROTOCOL))
+        return web.json_response(dict(ok=True, protocol=PROTOCOL, single_treasure=True))
     app.router.add_get("/health", health)
     app.router.add_get("/v1/rooms", service.list_rooms)
     app.router.add_post("/v1/rooms", service.create)
