@@ -17,6 +17,8 @@ import zlib
 from aiohttp import web, WSMsgType
 
 HUNT_WAIT,HUNT_TIME=30,300
+FISH_AREAS={200,300,1000,1100,1200,1300,1400,1800,1900,2200,2400,2601,3100}
+FISH_POINTS=tuple(1<<tier for tier in (0,0,2,3,3,1,0,0,0,1,2,1,3,2,1,0,0,2,0,0,2,1,1,1,0,0,2,0,2,1,2,1,0,0,0,1,0,1,2,1,1,1,0,1,2,1,3,1,0,1))
 SITE_HASH={1000: '8e6b799c8450b2c0bf55b417',
     1100: 'f3605740e8cfd2f6f5b2dc8f',
     1200: 'a24c7d61a74427a1876f330f',
@@ -124,6 +126,7 @@ class Room:
     players: dict = field(default_factory=dict)
     history: object = field(default_factory=lambda: deque(maxlen=200))
     chat_seq: int = 0
+    derbies: dict = field(default_factory=dict)
     hunts: dict = field(default_factory=dict)
     bans: set = field(default_factory=set)
 
@@ -302,7 +305,7 @@ class Service:
         if not p.public()["visible"] or data.get("area")!=area:
             return notice("Return to the field to play.")
         if cmd=="start":
-            if h:return notice("A hunt is already underway here.")
+            if h or area in room.derbies:return notice("A minigame is already underway here.")
             sites=data.get("sites")
             if area not in SITE_HASH or not isinstance(sites,list) or len(sites)>40:return notice("No treasure here.")
             if any(type(r)!=list or len(r)!=4 or any(type(n)!=int for n in r) for r in sites):return
@@ -495,6 +498,10 @@ class Service:
                 pass
         p.state = dict(area=area, epoch=epoch, seq=seq, animation=animation, visible=visible, pose=pose, **values, **extra)
         p.moved_at = time.monotonic()
+        line=data.get("line")
+        if (visible and 100<=animation<=116 and isinstance(line,list) and len(line)==6
+                and all(type(v) in (int,float) and abs(v)<=1200 for v in line)):
+            p.state["line"]=line
         if visible and 100 <= animation <= 116:
             p.fishing_at = p.moved_at
 
@@ -546,10 +553,90 @@ class Service:
             self.enqueue(target,dict(type="removed",reason="Banned" if ban else "Kicked"))
 
 
+    def derby(self,room,p,data):
+        now=time.monotonic()
+        self.update_derbies(room,now)
+        area=p.state["area"]
+        def note(text):
+            self.enqueue(p,dict(type="derby",event="notice",text=text))
+        if not p.hunt_limit.take():return
+        if not p.public()["visible"] or data.get("area")!=area or area not in FISH_AREAS:
+            return note("Visit a fishing area first.")
+        d=room.derbies.get(area)
+        cmd=data.get("cmd")
+        if cmd=="start":
+            if d or area in room.hunts:return note("A minigame is already underway here.")
+            if not p.start_limit.take():return note("Wait a minute before starting another game.")
+            room.derbies[area]=dict(round=secrets.randbelow(2000000000)+1,deadline=now+30,
+                name=p.nickname,seen=set(),scores={p.id:0},started=0,last={})
+            self.update_derbies(room,now)
+            return
+        if not d or data.get("round")!=d["round"]:return note("That invitation expired.")
+        if cmd=="leave":
+            d["scores"].pop(p.id,None)
+            if d["started"] and d["scores"]:self.standings(room,d)
+            self.enqueue(p,dict(type="derby",event="end",round=d["round"],text="You left the tournament."))
+        elif cmd=="join" and not d["started"]:
+            d["scores"][p.id]=0
+            self.enqueue(p,dict(type="derby",event="joined",area=area,round=d["round"],wait=math.ceil(d["deadline"]-now)))
+
+    def standings(self,room,d,final=False):
+        scores=d["scores"]
+        best=max(scores.values())
+        leaders=[room.players[i].nickname for i,n in scores.items() if n==best]
+        for pid,n in scores.items():
+            rank=1+sum(other>n for other in scores.values())
+            prize=([25,15,10][rank-1] if rank<=3 else 5) if n and final else 0
+            summary=""
+            if final:
+                summary=("No fish caught!" if not best else
+                         (leaders[0]+" wins" if len(leaders)==1 else str(len(leaders))+" tied for first")+f" with {best} pts!")
+                summary+=f" You scored {n} pts and earned {prize} Woofs."
+            self.enqueue(room.players[pid],dict(type="derby",event="end" if final else "score",
+                round=d["round"],score=n,rank=rank,count=len(scores),reward=prize,text=summary))
+
+    def update_derbies(self,room,now):
+        for area,d in list(room.derbies.items()):
+            scores=d["scores"]
+            before=len(scores)
+            for pid in list(d["seen"]):
+                q=room.players.get(pid)
+                if not q or not q.ws or q.state["area"]!=area:
+                    d["seen"].discard(pid)
+                    scores.pop(pid,None)
+                    if q:self.enqueue(q,dict(type="derby",event="end",round=d["round"]))
+            if not scores or (d["started"] and now>=d["deadline"]):
+                if scores:self.standings(room,d,True)
+                for pid in d["seen"]-scores.keys():
+                    self.enqueue(room.players[pid],dict(type="derby",event="end",round=d["round"]))
+                del room.derbies[area]
+                continue
+            if d["started"]:
+                if before!=len(scores):self.standings(room,d)
+                continue
+            if now>=d["deadline"]:
+                d.update(started=now,deadline=now+180)
+                for pid in d["seen"]:
+                    self.enqueue(room.players[pid],dict(type="derby",event="go" if pid in scores else "end",
+                        round=d["round"],area=area,count=len(scores),wait=180))
+                continue
+            for q in room.players.values():
+                if q.ws and q.state["area"]==area and q.id not in d["seen"] and q.public()["visible"]:
+                    d["seen"].add(q.id)
+                    self.enqueue(q,dict(type="derby",event="joined" if q.id in scores else "invite",
+                        area=area,name=d["name"],round=d["round"],wait=math.ceil(d["deadline"]-now)))
+
     def caught(self,room,p,data):
         fish=data.get("fish")
         if type(fish)!=int or not 5001<=fish<=5050 or not p.fishing_at or time.monotonic()-p.fishing_at>5:
             return
+        now=time.monotonic()
+        d=room.derbies.get(p.state["area"])
+        if (d and p.id in d["scores"] and d["started"] and d["started"]<=p.fishing_at
+                and now<d["deadline"] and now-d["last"].get(p.id,-10)>=2):
+            d["last"][p.id]=now
+            d["scores"][p.id]+=FISH_POINTS[fish-5001]
+            self.standings(room,d)
         p.fishing_at=0.
         if not p.chat_limit.take():
             return
@@ -577,7 +664,7 @@ class Service:
         p.ping_ms = -1
         p.out = asyncio.Queue(maxsize=64)
         p.expires = float("inf")
-        self.enqueue(p, dict(type="welcome", hunts=1, proximity=1, protocol=PROTOCOL, player=p.id,
+        self.enqueue(p, dict(type="welcome", derby=1, hunts=1, proximity=1, protocol=PROTOCOL, player=p.id,
             code=room.code, room=room.listing(), host=room.host,
             members=[dict(id=x.id, nickname=x.nickname) for x in room.players.values()],
             history=list(room.history)))
@@ -618,6 +705,8 @@ class Service:
                         await self.moderate(room,p,data)
                     elif data.get("type")=="caught":
                         self.caught(room,p,data)
+                    elif data.get("type")=="derby":
+                        self.derby(room,p,data)
                     elif data.get("type")=="hunt":
                         self.hunt(room,p,data)
                     elif data.get("type") == "move":
@@ -636,6 +725,7 @@ class Service:
             with suppress(asyncio.CancelledError, ConnectionError, asyncio.TimeoutError):
                 await writer
             p.ws = None
+            self.update_derbies(room,time.monotonic())
             for h in room.hunts.values():
                 h["players"].discard(p.id)
                 h["seen"].discard(p.id)
@@ -652,6 +742,7 @@ class Service:
         while True:
             tick += 1
             for room in list(self.rooms.values()):
+                if room.derbies:self.update_derbies(room,time.monotonic())
                 if room.hunts:self.update_hunts(room,time.monotonic())
                 for p in room.players.values():
                     # Legacy clients use stop-and-wait. Updated clients pipeline
@@ -706,7 +797,7 @@ def make_app():
     app = web.Application(client_max_size=4096, middlewares=[limits])
     app[SERVICE] = service
     async def health(request):
-        return web.json_response(dict(ok=True, protocol=PROTOCOL, single_treasure=True))
+        return web.json_response(dict(ok=True, protocol=PROTOCOL, single_treasure=True, derby=1))
     app.router.add_get("/health", health)
     app.router.add_get("/v1/rooms", service.list_rooms)
     app.router.add_post("/v1/rooms", service.create)
