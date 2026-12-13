@@ -16,6 +16,29 @@ import zlib
 
 from aiohttp import web, WSMsgType
 
+HUNT_WAIT,HUNT_TIME=30,300
+SITE_HASH={1000: '8e6b799c8450b2c0bf55b417',
+    1100: '5752dcd3ca21c2a44e2766a8',
+    1200: 'c34e116319f8e2423eebee55',
+    1300: '220fcc6b04b12b7cff541f30',
+    1400: '7e8a0f67dd814d1085c545e4',
+    1500: 'b7533fd3e0ab6a953afb4aac',
+    1501: 'ad1235be5f39d3da4f22f9b4',
+    1502: '91af921467fada250698569a',
+    1600: '07a9bf796c41cdd62e19ae33',
+    1700: 'c8278c4b140f38ff1a473493',
+    1800: 'ceb4cd0b1215a3e8e7e26b25',
+    1900: 'f07b564085b896243e3c0662',
+    2000: '2ea815a40f316fe721b64b5d',
+    2100: 'ea348bc31f996e602af04288',
+    2200: '34f782d78abb7c8a0933dda8',
+    2301: '6593a8d9d7a384200b1dd89b',
+    2302: '7f0211872790dd474fd95307',
+    2400: '8f41fe04953c0eedca415157',
+    2500: '641d23ac7146dbe5c147c085',
+    2600: 'bc9f917c15dda720da45a5b8',
+    2601: '7ceae4defec4e3333aabe80d',
+    2800: '55c8319f1fb7c86b934514e0'}
 PROTOCOL = 1
 GAME = "dog-island-slus21551-v1"
 START_AREA = 4100
@@ -80,6 +103,8 @@ class Player:
     state: dict = field(default_factory=lambda: dict(area=START_AREA, epoch=0, seq=-1,
         x=0., y=0., z=0., yaw=0., animation=0, phase=0., visible=False))
     move_limit: object = field(default_factory=lambda: Bucket(30, 60))
+    hunt_limit: object = field(default_factory=lambda: Bucket(3, 6))
+    start_limit: object = field(default_factory=lambda: Bucket(1/60, 2))
     chat_limit: object = field(default_factory=lambda: Bucket(1, 4))
 
     def public(self):
@@ -99,6 +124,7 @@ class Room:
     players: dict = field(default_factory=dict)
     history: object = field(default_factory=lambda: deque(maxlen=200))
     chat_seq: int = 0
+    hunts: dict = field(default_factory=dict)
     bans: set = field(default_factory=set)
 
     def listing(self):
@@ -257,6 +283,91 @@ class Service:
             await p.ws.close(code=1000, message=b"Left room")
         self.remove(room, p)
         return web.json_response(dict(ok=True))
+
+    def hunt(self,room,p,data):
+        now=time.monotonic()
+        self.update_hunts(room,now)
+        area=p.state["area"]
+        h=room.hunts.get(area)
+        def notice(text):
+            self.enqueue(p,dict(type="hunt",event="notice",text=text))
+        if not p.hunt_limit.take():
+            return
+        cmd=data.get("cmd")
+        if cmd=="leave":
+            for other in room.hunts.values():
+                other["players"].discard(p.id)
+            self.enqueue(p,dict(type="hunt",event="end",text="You left the hunt."))
+            return
+        if not p.public()["visible"] or data.get("area")!=area:
+            return notice("Return to the field to play.")
+        if cmd=="start":
+            if h:return notice("A hunt is already underway here.")
+            sites=data.get("sites")
+            if area not in SITE_HASH or not isinstance(sites,list) or len(sites)>40:return notice("No treasure here.")
+            if any(type(r)!=list or len(r)!=4 or any(type(n)!=int for n in r) for r in sites):return
+            if hashlib.sha256(json.dumps(sites,separators=(',',':')).encode()).hexdigest()[:24]!=SITE_HASH[area]:
+                return notice("Update your game to use this treasure map.")
+            if not p.start_limit.take():return notice("Wait a minute before starting another hunt.")
+            h=room.hunts[area]=dict(players={p.id},sites=sites,deadline=now+HUNT_WAIT,
+                name=p.nickname,seen=set(),rank=0,round=secrets.randbelow(2000000000)+1)
+            self.invite(room,area,h,now)
+            return
+        if not h or data.get("round")!=h["round"]:return notice("This invitation has expired.")
+        if cmd=="join":
+            if "goal" in h:return notice("The hunt has already started.")
+            h["players"].add(p.id)
+            self.enqueue(p,dict(type="hunt",event="joined",area=area,round=h["round"],
+                wait=math.ceil(h["deadline"]-now),text="You joined the Treasure Hunt!"))
+        if cmd!="dig" or "goal" not in h or p.id not in h["players"]:return
+        idx=data.get("site")
+        if type(idx)!=int or not 0<=idx<len(h["sites"]):return
+        item,x,y,z=h["sites"][idx]
+        if item!=h["goal"] or sum((p.state[k]-v)**2 for k,v in zip("xyz",(x,y,z)))>125**2:return
+        h["players"].remove(p.id)
+        h["rank"]+=1
+        rank=h["rank"]
+        prize=(25,15,10)[rank-1] if rank<=3 else 5
+        h["deadline"]=min(h["deadline"],now+30)
+        self.enqueue(p,dict(type="hunt",event="win",round=h["round"],reward=prize,
+            text=f"Place {rank}! You earned {prize} Woofs."))
+        for q in room.players.values():
+            if q.state["area"]==area and q!=p:
+                self.enqueue(q,dict(type="hunt",event="rank",round=h["round"],wait=math.ceil(h["deadline"]-now),
+                    text=f"{p.nickname} found the treasure! Place {rank}."))
+
+    def invite(self,room,area,h,now):
+        for q in room.players.values():
+            if q.ws and q.public()["visible"] and q.state["area"]==area and q.id not in h["seen"]:
+                h["seen"].add(q.id)
+                self.enqueue(q,dict(type="hunt",event="joined" if q.id in h["players"] else "invite",
+                    area=area,round=h["round"],wait=math.ceil(h["deadline"]-now),name=h["name"]))
+
+    def update_hunts(self,room,now):
+        for area,h in list(room.hunts.items()):
+            h["seen"]={pid for pid in h["seen"] if pid in room.players and room.players[pid].state["area"]==area}
+            for pid in list(h["players"]):
+                q=room.players.get(pid)
+                if not q or not q.ws or q.state["area"]!=area or (now>=h["deadline"] and not q.public()["visible"]):
+                    h["players"].discard(pid)
+                    if q:self.enqueue(q,dict(type="hunt",event="end",text="You left the hunt."))
+            if not h["players"] or (now>=h["deadline"] and "goal" in h):
+                del room.hunts[area]
+                for pid in h["seen"]:
+                    if pid in room.players:self.enqueue(room.players[pid],dict(type="hunt",event="expired",round=h["round"]))
+                continue
+            if "goal" in h:continue
+            if now<h["deadline"]:
+                self.invite(room,area,h,now)
+                continue
+            sites=h["sites"]
+            goal=h["goal"]=secrets.choice(sorted(set(r[0] for r in sites)))
+            start=max(range(len(sites)),key=lambda i:min((sites[i][1]-x)**2+(sites[i][3]-z)**2 for it,x,y,z in sites if it==goal))
+            h["deadline"]=now+HUNT_TIME
+            for pid in h["seen"]:
+                if pid in room.players:
+                    self.enqueue(room.players[pid],dict(type="hunt",event="go" if pid in h["players"] else "expired",
+                        round=h["round"],area=area,goal=goal,start=start,wait=HUNT_TIME))
 
     def move(self, p, data):
         if not p.move_limit.take():
@@ -446,7 +557,7 @@ class Service:
         p.ping_ms = -1
         p.out = asyncio.Queue(maxsize=64)
         p.expires = float("inf")
-        self.enqueue(p, dict(type="welcome", proximity=1, protocol=PROTOCOL, player=p.id,
+        self.enqueue(p, dict(type="welcome", hunts=1, proximity=1, protocol=PROTOCOL, player=p.id,
             code=room.code, room=room.listing(), host=room.host,
             members=[dict(id=x.id, nickname=x.nickname) for x in room.players.values()],
             history=list(room.history)))
@@ -487,6 +598,8 @@ class Service:
                         await self.moderate(room,p,data)
                     elif data.get("type")=="caught":
                         self.caught(room,p,data)
+                    elif data.get("type")=="hunt":
+                        self.hunt(room,p,data)
                     elif data.get("type") == "move":
                         self.move(p, data)
                     elif data.get("type") == "chat":
@@ -503,6 +616,9 @@ class Service:
             with suppress(asyncio.CancelledError, ConnectionError, asyncio.TimeoutError):
                 await writer
             p.ws = None
+            for h in room.hunts.values():
+                h["players"].discard(p.id)
+                h["seen"].discard(p.id)
             p.audio.clear()
             p.listening = False
             p.state["visible"] = False
@@ -516,6 +632,7 @@ class Service:
         while True:
             tick += 1
             for room in list(self.rooms.values()):
+                if room.hunts:self.update_hunts(room,time.monotonic())
                 for p in room.players.values():
                     # Legacy clients use stop-and-wait. Updated clients pipeline
                     # bounded snapshots to keep latency out of the tick rate.
