@@ -308,14 +308,19 @@ class Service:
             if any(type(r)!=list or len(r)!=4 or any(type(n)!=int for n in r) for r in sites):return
             if hashlib.sha256(json.dumps(sites,separators=(',',':')).encode()).hexdigest()[:24]!=SITE_HASH[area]:
                 return notice("Update your game to use this treasure map.")
+            spots=data.get("spots",list(range(len(sites))))
+            if not isinstance(spots,list) or not spots or len(spots)>len(sites) or any(type(i)!=int or not 0<=i<len(sites) for i in spots):
+                return notice("No reachable treasure on this trail.")
             if not p.start_limit.take():return notice("Wait a minute before starting another hunt.")
-            h=room.hunts[area]=dict(players={p.id},sites=sites,deadline=now+HUNT_WAIT,
+            h=room.hunts[area]=dict(players={p.id},sites=sites,spots=spots,found=set(),deadline=now+HUNT_WAIT,
                 name=p.nickname,seen=set(),rank=0,round=secrets.randbelow(2000000000)+1)
             self.invite(room,area,h,now)
             return
         if not h or data.get("round")!=h["round"]:return notice("This invitation has expired.")
         if cmd=="join":
             if "goal" in h:return notice("The hunt has already started.")
+            if data.get("spots",h["spots"])!=h["spots"]:
+                return notice("Walk to the host's part of this area before joining.")
             h["players"].add(p.id)
             self.enqueue(p,dict(type="hunt",event="joined",area=area,round=h["round"],
                 wait=math.ceil(h["deadline"]-now),text="You joined the Treasure Hunt!"))
@@ -323,18 +328,26 @@ class Service:
         idx=data.get("site")
         if type(idx)!=int or not 0<=idx<len(h["sites"]):return
         item,x,y,z=h["sites"][idx]
-        if item!=h["goal"] or sum((p.state[k]-v)**2 for k,v in zip("xyz",(x,y,z)))>125**2:return
+        if idx not in h["spots"] or (p.id,idx) in h["found"] or sum((p.state[k]-v)**2 for k,v in zip("xyz",(x,y,z)))>125**2:return
+        h["found"].add((p.id,idx))
+        if item!=h["goal"]:
+            for q in room.players.values():
+                if q.id!=p.id and q.state["area"]==area:
+                    self.enqueue(q,dict(type="hunt",event="find",name=p.nickname,area=area,site=idx,round=h["round"]))
+            return
         h["players"].remove(p.id)
         h["rank"]+=1
         rank=h["rank"]
+        suffix="th" if 11<=rank<=13 else {1:"st",2:"nd",3:"rd"}.get(rank%10,"th")
+        result=f"{p.nickname} got {rank}{suffix} place!"
         prize=(25,15,10)[rank-1] if rank<=3 else 5
         h["deadline"]=min(h["deadline"],now+30)
         self.enqueue(p,dict(type="hunt",event="win",round=h["round"],reward=prize,
-            text=f"Place {rank}! You earned {prize} Woofs."))
+            text=f"{result} You earned {prize} Woofs."))
         for q in room.players.values():
             if q.state["area"]==area and q!=p:
                 self.enqueue(q,dict(type="hunt",event="rank",round=h["round"],wait=math.ceil(h["deadline"]-now),
-                    text=f"{p.nickname} found the treasure! Place {rank}."))
+                    text=result))
 
     def invite(self,room,area,h,now):
         for q in room.players.values():
@@ -361,13 +374,13 @@ class Service:
                 self.invite(room,area,h,now)
                 continue
             sites=h["sites"]
-            goal=h["goal"]=secrets.choice(sorted(set(r[0] for r in sites)))
-            start=max(range(len(sites)),key=lambda i:min((sites[i][1]-x)**2+(sites[i][3]-z)**2 for it,x,y,z in sites if it==goal))
+            goal=h["goal"]=secrets.choice(sorted(set(sites[i][0] for i in h["spots"])))
+            start=max(h["spots"],key=lambda i:min((sites[i][1]-x)**2+(sites[i][3]-z)**2 for it,x,y,z in sites if it==goal))
             h["deadline"]=now+HUNT_TIME
             for pid in h["seen"]:
                 if pid in room.players:
                     self.enqueue(room.players[pid],dict(type="hunt",event="go" if pid in h["players"] else "expired",
-                        round=h["round"],area=area,goal=goal,start=start,wait=HUNT_TIME))
+                        round=h["round"],area=area,goal=goal,start=start,spots=h["spots"],wait=HUNT_TIME))
 
     def move(self, p, data):
         if not p.move_limit.take():
