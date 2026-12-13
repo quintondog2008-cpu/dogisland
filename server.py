@@ -64,7 +64,9 @@ class Player:
     fishing_at: float = 0.
     wire2: bool = False
     listening: bool = False
-    speech: str = ""
+    stream: bool = False
+    pending: dict = field(default_factory=dict)
+    audio: list = field(default_factory=list)
     heard: dict = field(default_factory=dict)
     ack_tick: int = 0
     sent_tick: int = 0
@@ -261,10 +263,13 @@ class Service:
             return
         ack = data.get("state_ack", 0)
         if type(ack) is int and 0 <= ack <= p.sent_tick:
-            if p.sent_at and ack == p.sent_tick and ack > p.ack_tick:
-                sample = max(1, round((time.monotonic() - p.sent_at) * 1000))
+            if ack in p.pending and ack > p.ack_tick:
+                sample = max(1, round((time.monotonic() - p.pending[ack]) * 1000))
                 p.ping_ms = sample if p.ping_ms < 0 else round((3*p.ping_ms + sample)/4)
             p.ack_tick = max(p.ack_tick, ack)
+            while p.pending and next(iter(p.pending)) <= ack:
+                del p.pending[next(iter(p.pending))]
+        p.stream = p.wire2 and data.get("stream") == 1
         p.wants_roster = data.get("roster") is True
         area, epoch, seq = data.get("area"), data.get("epoch"), data.get("seq")
         if type(area) is not int or not 1000 <= area <= 5400:
@@ -348,11 +353,13 @@ class Service:
         # One ephemeral 100ms mono packet per movement. Never put audio into public state or history.
         p.listening = data.get("listen") is True
         audio = data.get("speech", "")
-        p.speech = ""
+        if not visible or not p.listening or area != p.state["area"]:
+            p.audio.clear()
         if visible and p.listening and isinstance(audio, str) and len(audio)==2136:
             try:
                 if len(base64.b64decode(audio, validate=True))==1600:
-                    p.speech = audio
+                    p.audio.append((seq,time.monotonic(),audio))
+                    del p.audio[:-3]
             except ValueError:
                 pass
         p.state = dict(area=area, epoch=epoch, seq=seq, animation=animation, visible=visible, pose=pose, **values, **extra)
@@ -366,17 +373,20 @@ class Service:
             return []
         peers=[]
         for x in room.players.values():
-            if x is p or x.ws is None or not x.speech or not x.state["visible"] or now-x.moved_at>.25:
+            if x is p or x.ws is None or not x.audio or not x.state["visible"] or now-x.moved_at>.25:
                 continue
-            if x.state["area"]!=p.state["area"] or p.heard.get(x.id)==x.state["seq"]:
+            if x.state["area"]!=p.state["area"]:
                 continue
             distance=math.sqrt(sum((x.state[k]-p.state[k])**2 for k in ("x","y","z")))
             if distance<1000:
-                peers.append((distance,x))
+                for seq,at,audio in x.audio:
+                    if now-at<.25 and seq>p.heard.get(x.id,-1):
+                        peers.append((distance,x,seq,audio))
+                        break
         result=[]
-        for distance,x in sorted(peers,key=lambda pair:pair[0])[:6]:
-            p.heard[x.id]=x.state["seq"]
-            result.append(dict(player=x.id,audio=x.speech,gain=min(1.,(1000-distance)/800)))
+        for distance,x,seq,audio in sorted(peers,key=lambda pair:pair[0])[:6]:
+            p.heard[x.id]=seq
+            result.append(dict(player=x.id,audio=audio,gain=min(1.,(1000-distance)/800)))
         return result
 
     def chat(self, room, p, data):
@@ -430,6 +440,8 @@ class Service:
         p.ws = ws
         p.wire2 = request.query.get("wire") == "2"
         p.ack_tick = p.sent_tick = 0
+        p.pending.clear()
+        p.stream = False
         p.roster_at = p.sent_at = 0.
         p.ping_ms = -1
         p.out = asyncio.Queue(maxsize=64)
@@ -491,7 +503,7 @@ class Service:
             with suppress(asyncio.CancelledError, ConnectionError, asyncio.TimeoutError):
                 await writer
             p.ws = None
-            p.speech = ""
+            p.audio.clear()
             p.listening = False
             p.state["visible"] = False
             p.expires = time.monotonic() + RECONNECT_SECONDS
@@ -500,28 +512,37 @@ class Service:
 
     async def ticks(self):
         tick = 0
+        deadline = time.monotonic()
         while True:
             tick += 1
             for room in list(self.rooms.values()):
                 for p in room.players.values():
-                    if p.ws is None or p.out.qsize() > 0 or (p.wire2 and p.sent_tick > p.ack_tick):
+                    # Legacy clients use stop-and-wait. Updated clients pipeline
+                    # bounded snapshots to keep latency out of the tick rate.
+                    if not p.stream and tick % 2:
+                        continue
+                    if p.ws is None or p.out.qsize() or (p.wire2 and len(p.pending)>=(16 if p.stream else 1)):
                         continue
                     # A full area snapshot makes departures and teleports
                     # unambiguous. Remote dogs never cross room boundaries.
                     p.sent_tick = tick
                     p.sent_at = time.monotonic()
+                    if len(p.pending)>=16:
+                        del p.pending[next(iter(p.pending))]
+                    p.pending[tick] = p.sent_at
                     if p.wants_roster and p.sent_at >= p.roster_at:
                         p.roster_at = p.sent_at + 1
                         self.enqueue(p, dict(type="roster", host=room.host, clock=int(time.time())%86400, members=[
                             dict(id=x.id, nickname=x.nickname, ping=x.ping_ms)
                             for x in room.players.values() if x.ws is not None]))
-                    self.enqueue(p, dict(type="state", voices=self.nearby(room,p), tick=tick, ack=p.state["seq"], area=p.state["area"],
+                    self.enqueue(p, dict(type="state", voices=self.nearby(room,p) if not tick%2 else [], tick=tick, ack=p.state["seq"], area=p.state["area"],
                         players=[x.public() for x in room.players.values()
                                  if x.id != p.id and x.ws is not None and x.state["visible"]
                                  and x.state["area"] == p.state["area"]]))
-            if tick % 20 == 0:
+            if tick % 40 == 0:
                 self.reap()
-            await asyncio.sleep(.1)
+            deadline = max(deadline+.05,time.monotonic())
+            await asyncio.sleep(max(0,deadline-time.monotonic()))
 
 
 SERVICE = web.AppKey("service", Service)
