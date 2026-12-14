@@ -57,7 +57,7 @@ def clean_text(value, maximum):
     # The extracted Latin game font supports these characters. Unsupported
     # characters are rejected, not replaced with misleading blank glyphs.
     if not 1 <= len(value) <= maximum or any(not 32 <= ord(c) <= 255 for c in value):
-        raise ValueError(f"Use 1Ã¢â‚¬â€œ{maximum} supported letters, numbers or punctuation")
+        raise ValueError(f"Use 1â€“{maximum} supported letters, numbers or punctuation")
     return value
 
 
@@ -126,6 +126,7 @@ class Room:
     players: dict = field(default_factory=dict)
     history: object = field(default_factory=lambda: deque(maxlen=200))
     chat_seq: int = 0
+    bombs: dict = field(default_factory=dict)
     derbies: dict = field(default_factory=dict)
     hunts: dict = field(default_factory=dict)
     bans: set = field(default_factory=set)
@@ -234,7 +235,7 @@ class Service:
         maximum = data.get("maximum", 8)
         public = data.get("public", True)
         if type(maximum) is not int or not 2 <= maximum <= MAX_PLAYERS or type(public) is not bool:
-            raise ValueError("Room size must be 2Ã¢â‚¬â€œ40 and visibility must be public or private")
+            raise ValueError("Room size must be 2â€“40 and visibility must be public or private")
         self.reap()
         if len(self.rooms) >= MAX_ROOMS:
             raise web.HTTPServiceUnavailable(text="Room service is full")
@@ -305,7 +306,7 @@ class Service:
         if not p.public()["visible"] or data.get("area")!=area:
             return notice("Return to the field to play.")
         if cmd=="start":
-            if h or area in room.derbies:return notice("A minigame is already underway here.")
+            if h or area in room.derbies or area in room.bombs:return notice("A minigame is already underway here.")
             sites=data.get("sites")
             if area not in SITE_HASH or not isinstance(sites,list) or len(sites)>40:return notice("No treasure here.")
             if any(type(r)!=list or len(r)!=4 or any(type(n)!=int for n in r) for r in sites):return
@@ -553,6 +554,90 @@ class Service:
             self.enqueue(target,dict(type="removed",reason="Banned" if ban else "Kicked"))
 
 
+    def bomb(self,room,p,data):
+        now=time.monotonic()
+        self.update_bombs(room,now)
+        area=p.state["area"]
+        def note(text):
+            self.enqueue(p,dict(type="bomb",event="notice",text=text))
+        if not p.hunt_limit.take():return
+        if not p.public()["visible"] or data.get("area")!=area or area not in SITE_HASH and area!=4100:
+            return note("Start Bomb Tag in Pupsville or on a treasure trail.")
+        d=room.bombs.get(area)
+        cmd=data.get("cmd")
+        if cmd=="start":
+            if d or area in room.hunts or area in room.derbies:return note("A minigame is already underway here.")
+            if not p.start_limit.take():return note("Wait a minute before starting another game.")
+            room.bombs[area]=dict(round=secrets.randbelow(2000000000)+1,deadline=now+20,
+                name=p.nickname,seen=set(),players=[p.id],holder="",started=False)
+            self.update_bombs(room,now)
+            return
+        if not d or data.get("round")!=d["round"]:return note("That invitation expired.")
+        if cmd=="leave" and p.id in d["players"]:
+            d["players"].remove(p.id)
+            self.enqueue(p,dict(type="bomb",event="end",round=d["round"],text="You left Bomb Tag."))
+            self.update_bombs(room,now)
+        elif cmd=="join" and not d["started"] and p.id not in d["players"]:
+            d["players"].append(p.id)
+            self.enqueue(p,dict(type="bomb",event="joined",area=area,round=d["round"],wait=math.ceil(d["deadline"]-now)))
+
+    def update_bombs(self,room,now):
+        for area,d in list(room.bombs.items()):
+            ids=d["players"]
+            def send(pid,event,**kw):
+                if pid in room.players:
+                    self.enqueue(room.players[pid],dict(type="bomb",event=event,area=area,round=d["round"],**kw))
+            for pid in list(d["seen"]):
+                q=room.players.get(pid)
+                if not q or not q.ws or q.state["area"]!=area or (pid in ids and now-q.moved_at>3):
+                    d["seen"].discard(pid)
+                    if pid in ids:ids.remove(pid)
+                    send(pid,"end",text="You left Bomb Tag.")
+            if not d["started"]:
+                for q in room.players.values():
+                    if q.id not in d["seen"] and q.ws and q.state["area"]==area and q.public()["visible"]:
+                        d["seen"].add(q.id)
+                        send(q.id,"joined" if q.id in ids else "invite",name=d["name"],wait=max(0,math.ceil(d["deadline"]-now)))
+                if ids and now<d["deadline"]:continue
+                for pid in d["seen"]-set(ids):send(pid,"end")
+                d["seen"]=set(ids)
+                if len(ids)<2:
+                    for pid in ids:send(pid,"end",text="Bomb Tag needs at least two players.")
+                    del room.bombs[area]
+                    continue
+                secrets.SystemRandom().shuffle(ids)
+                d.update(started=True,holder=secrets.choice(ids),deadline=now+20,lock=now+1.2,blocked=None)
+                for slot,pid in enumerate(ids):
+                    send(pid,"go",slot=slot,holder=d["holder"],name=room.players[d["holder"]].nickname,count=len(ids),ms=20000)
+                continue
+            if len(ids)>1 and now>=d["deadline"] and d["holder"] in ids:
+                out=d["holder"]
+                ids.remove(out)
+                d["seen"].discard(out)
+                send(out,"end",text="Time's up! You're out of Bomb Tag.")
+                for pid in ids:send(pid,"notice",text=room.players[out].nickname+" is out!")
+                d["deadline"]=now+20
+            if len(ids)<2:
+                for pid in ids:send(pid,"end",text=room.players[pid].nickname+" won Bomb Tag!")
+                del room.bombs[area]
+                continue
+            prev=d["holder"]
+            if prev not in ids:
+                d.update(holder=secrets.choice(ids),blocked=None,lock=now+1)
+            elif now>=d["lock"]:
+                a=room.players[prev].state
+                def distance(pid):
+                    b=room.players[pid].state
+                    if not a["visible"] or not b["visible"] or abs(a["y"]-b["y"])>40:return math.inf
+                    return math.hypot(a["x"]-b["x"],a["z"]-b["z"])
+                if d["blocked"] not in ids or distance(d["blocked"])>85:d["blocked"]=None
+                target=min((pid for pid in ids if pid not in (prev,d["blocked"])),key=distance,default=None)
+                if target and distance(target)<=60:
+                    d.update(holder=target,blocked=prev,lock=now+0.85)
+            if d["holder"]!=prev:
+                for pid in ids:send(pid,"pass",holder=d["holder"],name=room.players[d["holder"]].nickname,
+                    count=len(ids),ms=max(0,round((d["deadline"]-now)*1000)))
+
     def derby(self,room,p,data):
         now=time.monotonic()
         self.update_derbies(room,now)
@@ -565,7 +650,7 @@ class Service:
         d=room.derbies.get(area)
         cmd=data.get("cmd")
         if cmd=="start":
-            if d or area in room.hunts:return note("A minigame is already underway here.")
+            if d or area in room.hunts or area in room.bombs:return note("A minigame is already underway here.")
             if not p.start_limit.take():return note("Wait a minute before starting another game.")
             room.derbies[area]=dict(round=secrets.randbelow(2000000000)+1,deadline=now+30,
                 name=p.nickname,seen=set(),scores={p.id:0},started=0,last={})
@@ -664,7 +749,7 @@ class Service:
         p.ping_ms = -1
         p.out = asyncio.Queue(maxsize=64)
         p.expires = float("inf")
-        self.enqueue(p, dict(type="welcome", derby=1, hunts=1, proximity=1, protocol=PROTOCOL, player=p.id,
+        self.enqueue(p, dict(type="welcome", bomb=1,derby=1, hunts=1, proximity=1, protocol=PROTOCOL, player=p.id,
             code=room.code, room=room.listing(), host=room.host,
             members=[dict(id=x.id, nickname=x.nickname) for x in room.players.values()],
             history=list(room.history)))
@@ -705,6 +790,8 @@ class Service:
                         await self.moderate(room,p,data)
                     elif data.get("type")=="caught":
                         self.caught(room,p,data)
+                    elif data.get("type")=="bomb":
+                        self.bomb(room,p,data)
                     elif data.get("type")=="derby":
                         self.derby(room,p,data)
                     elif data.get("type")=="hunt":
@@ -742,6 +829,7 @@ class Service:
         while True:
             tick += 1
             for room in list(self.rooms.values()):
+                if room.bombs:self.update_bombs(room,time.monotonic())
                 if room.derbies:self.update_derbies(room,time.monotonic())
                 if room.hunts:self.update_hunts(room,time.monotonic())
                 for p in room.players.values():
@@ -797,7 +885,7 @@ def make_app():
     app = web.Application(client_max_size=4096, middlewares=[limits])
     app[SERVICE] = service
     async def health(request):
-        return web.json_response(dict(ok=True, protocol=PROTOCOL, single_treasure=True, derby=1))
+        return web.json_response(dict(ok=True, protocol=PROTOCOL, single_treasure=True, bomb=1,derby=1))
     app.router.add_get("/health", health)
     app.router.add_get("/v1/rooms", service.list_rooms)
     app.router.add_post("/v1/rooms", service.create)
