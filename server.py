@@ -17,6 +17,7 @@ import zlib
 from aiohttp import web, WSMsgType
 
 HUNT_WAIT,HUNT_TIME=30,300
+BUG_AREAS={1000,1100,1200,1300,1400,1500,2400,4200}
 FISH_AREAS={200,300,1000,1100,1200,1300,1400,1800,1900,2200,2400,2601,3100}
 FISH_POINTS=tuple(1<<tier for tier in (0,0,2,3,3,1,0,0,0,1,2,1,3,2,1,0,0,2,0,0,2,1,1,1,0,0,2,0,2,1,2,1,0,0,0,1,0,1,2,1,1,1,0,1,2,1,3,1,0,1))
 SITE_HASH={1000: '8e6b799c8450b2c0bf55b417',
@@ -107,6 +108,7 @@ class Player:
     move_limit: object = field(default_factory=lambda: Bucket(30, 60))
     hunt_limit: object = field(default_factory=lambda: Bucket(3, 6))
     start_limit: object = field(default_factory=lambda: Bucket(1/60, 2))
+    bark_limit: object = field(default_factory=lambda: Bucket(2, 2))
     chat_limit: object = field(default_factory=lambda: Bucket(1, 4))
 
     def public(self):
@@ -638,6 +640,26 @@ class Service:
                 for pid in ids:send(pid,"pass",holder=d["holder"],name=room.players[d["holder"]].nickname,
                     count=len(ids),ms=max(0,round((d["deadline"]-now)*1000)))
 
+    def bark(self,room,p,data):
+        area=p.state["area"]
+        if data.get("area")!=area or not p.public()["visible"] or not p.bark_limit.take():return
+        for q in room.players.values():
+            if q is p or not q.ws or area!=q.state["area"] or not q.public()["visible"]:continue
+            distance=math.hypot(q.state["x"]-p.state["x"],q.state["z"]-p.state["z"])
+            if distance<1400:self.enqueue(q,dict(type="bark",player=p.id,area=area,gain=round(110*(1-distance/1400))))
+
+    def bug_caught(self,room,p,data):
+        now=time.monotonic()
+        area=p.state["area"]
+        d=room.derbies.get(area)
+        item=data.get("bug")
+        if not (d and d.get("bugs") and d["started"] and d["started"]<=now<d["deadline"]
+                and p.id in d["scores"] and data.get("round")==d["round"] and data.get("area")==area
+                and type(item)==int and 5051<=item<=5100 and now-d["last"].get(p.id,-10)>=1):return
+        d["last"][p.id]=now
+        d["scores"][p.id]+=1
+        self.standings(room,d)
+
     def derby(self,room,p,data):
         now=time.monotonic()
         self.update_derbies(room,now)
@@ -645,25 +667,26 @@ class Service:
         def note(text):
             self.enqueue(p,dict(type="derby",event="notice",text=text))
         if not p.hunt_limit.take():return
-        if not p.public()["visible"] or data.get("area")!=area or area not in FISH_AREAS:
-            return note("Visit a fishing area first.")
+        bugs=data.get("bugs") is True
+        if not p.public()["visible"] or data.get("area")!=area or area not in (BUG_AREAS if bugs else FISH_AREAS):
+            return note("Visit a bug-catching area first." if bugs else "Visit a fishing area first.")
         d=room.derbies.get(area)
         cmd=data.get("cmd")
         if cmd=="start":
             if d or area in room.hunts or area in room.bombs:return note("A minigame is already underway here.")
             if not p.start_limit.take():return note("Wait a minute before starting another game.")
-            room.derbies[area]=dict(round=secrets.randbelow(2000000000)+1,deadline=now+30,
+            room.derbies[area]=dict(bugs=bugs,round=secrets.randbelow(2000000000)+1,deadline=now+30,
                 name=p.nickname,seen=set(),scores={p.id:0},started=0,last={})
             self.update_derbies(room,now)
             return
-        if not d or data.get("round")!=d["round"]:return note("That invitation expired.")
+        if not d or bugs!=d.get("bugs",False) or data.get("round")!=d["round"]:return note("That invitation expired.")
         if cmd=="leave":
             d["scores"].pop(p.id,None)
             if d["started"] and d["scores"]:self.standings(room,d)
             self.enqueue(p,dict(type="derby",event="end",round=d["round"],text="You left the tournament."))
         elif cmd=="join" and not d["started"]:
             d["scores"][p.id]=0
-            self.enqueue(p,dict(type="derby",event="joined",area=area,round=d["round"],wait=math.ceil(d["deadline"]-now)))
+            self.enqueue(p,dict(type="derby",bugs=d.get("bugs",False),event="joined",area=area,round=d["round"],wait=math.ceil(d["deadline"]-now)))
 
     def standings(self,room,d,final=False):
         scores=d["scores"]
@@ -674,7 +697,7 @@ class Service:
             prize=([25,15,10][rank-1] if rank<=3 else 5) if n and final else 0
             summary=""
             if final:
-                summary=("No fish caught!" if not best else
+                summary=(("No bugs caught!" if d.get("bugs") else "No fish caught!") if not best else
                          (leaders[0]+" wins" if len(leaders)==1 else str(len(leaders))+" tied for first")+f" with {best} pts!")
                 summary+=f" You scored {n} pts and earned {prize} Woofs."
             self.enqueue(room.players[pid],dict(type="derby",event="end" if final else "score",
@@ -708,7 +731,7 @@ class Service:
             for q in room.players.values():
                 if q.ws and q.state["area"]==area and q.id not in d["seen"] and q.public()["visible"]:
                     d["seen"].add(q.id)
-                    self.enqueue(q,dict(type="derby",event="joined" if q.id in scores else "invite",
+                    self.enqueue(q,dict(type="derby",bugs=d.get("bugs",False),event="joined" if q.id in scores else "invite",
                         area=area,name=d["name"],round=d["round"],wait=math.ceil(d["deadline"]-now)))
 
     def caught(self,room,p,data):
@@ -717,7 +740,7 @@ class Service:
             return
         now=time.monotonic()
         d=room.derbies.get(p.state["area"])
-        if (d and p.id in d["scores"] and d["started"] and d["started"]<=p.fishing_at
+        if (d and not d.get("bugs") and p.id in d["scores"] and d["started"] and d["started"]<=p.fishing_at
                 and now<d["deadline"] and now-d["last"].get(p.id,-10)>=2):
             d["last"][p.id]=now
             d["scores"][p.id]+=FISH_POINTS[fish-5001]
@@ -749,7 +772,7 @@ class Service:
         p.ping_ms = -1
         p.out = asyncio.Queue(maxsize=64)
         p.expires = float("inf")
-        self.enqueue(p, dict(type="welcome", bomb=1,derby=1, hunts=1, proximity=1, protocol=PROTOCOL, player=p.id,
+        self.enqueue(p, dict(type="welcome", bugs=1,barks=1,bomb=1,derby=1, hunts=1, proximity=1, protocol=PROTOCOL, player=p.id,
             code=room.code, room=room.listing(), host=room.host,
             members=[dict(id=x.id, nickname=x.nickname) for x in room.players.values()],
             history=list(room.history)))
@@ -788,6 +811,10 @@ class Service:
                         continue
                     if data.get("type") in ("kick","ban"):
                         await self.moderate(room,p,data)
+                    elif data.get("type")=="bark":
+                        self.bark(room,p,data)
+                    elif data.get("type")=="bug_caught":
+                        self.bug_caught(room,p,data)
                     elif data.get("type")=="caught":
                         self.caught(room,p,data)
                     elif data.get("type")=="bomb":
@@ -885,7 +912,7 @@ def make_app():
     app = web.Application(client_max_size=4096, middlewares=[limits])
     app[SERVICE] = service
     async def health(request):
-        return web.json_response(dict(ok=True, protocol=PROTOCOL, single_treasure=True, bomb=1,derby=1))
+        return web.json_response(dict(ok=True, protocol=PROTOCOL, single_treasure=True, bugs=1,barks=1,bomb=1,derby=1))
     app.router.add_get("/health", health)
     app.router.add_get("/v1/rooms", service.list_rooms)
     app.router.add_post("/v1/rooms", service.create)
