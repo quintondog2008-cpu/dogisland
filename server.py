@@ -395,9 +395,23 @@ class Service:
                     self.enqueue(room.players[pid],dict(type="hunt",event="go" if pid in h["players"] else "expired",
                         round=h["round"],area=area,goal=goal,start=start,spots=h["spots"],wait=HUNT_TIME))
 
-    def move(self, p, data):
+    def move(self, p, data, *, bug_round=False):
         if not p.move_limit.take():
             return
+        try:
+            self.apply_move(p,data)
+        except ValueError as exc:
+            # Temporary minigame props and partial rig changes are not cosmetics.
+            # Revalidate movement without forwarding the invalid visual data.
+            if not bug_round or str(exc) not in ("Invalid cosmetics","Invalid accessory matrix size",
+                                "Mismatched body matrices","Invalid head anchor","Invalid animation or visibility"):
+                raise
+            simple={k:v for k,v in data.items() if k not in
+                    ("pose","appearance","world_pose","item_poses","head_x","head_y","head_z")}
+            simple["animation"]=0
+            self.apply_move(p,simple)
+
+    def apply_move(self,p,data):
         ack = data.get("state_ack", 0)
         if type(ack) is int and 0 <= ack <= p.sent_tick:
             if ack in p.pending and ack > p.ack_tick:
@@ -689,7 +703,8 @@ class Service:
             self.enqueue(p,dict(type="derby",bugs=d.get("bugs",False),event="joined",area=area,round=d["round"],wait=math.ceil(d["deadline"]-now)))
 
     def standings(self,room,d,final=False):
-        scores=d["scores"]
+        scores={pid:n for pid,n in d["scores"].items() if pid in room.players}
+        if not scores:return
         best=max(scores.values())
         leaders=[room.players[i].nickname for i,n in scores.items() if n==best]
         for pid,n in scores.items():
@@ -709,6 +724,9 @@ class Service:
             before=len(scores)
             for pid in list(d["seen"]):
                 q=room.players.get(pid)
+                if (q and q.ws is None and q.expires>now and d.get("bugs")
+                        and pid in scores and q.state["area"]==area):
+                    continue  # Reserve the same session's place during the reconnect grace period.
                 if not q or not q.ws or q.state["area"]!=area:
                     d["seen"].discard(pid)
                     scores.pop(pid,None)
@@ -777,6 +795,19 @@ class Service:
             members=[dict(id=x.id, nickname=x.nickname) for x in room.players.values()],
             history=list(room.history)))
         self.broadcast(room, dict(type="joined", player=p.id, nickname=p.nickname))
+        now=time.monotonic()
+        area=p.state["area"]
+        d=room.derbies.get(area)
+        if d and d.get("bugs") and p.id in d["scores"] and now<d["deadline"]:
+            # Replay the existing protocol in order so even older clients rebuild their HUD.
+            scores=d["scores"]
+            wait=math.ceil(d["deadline"]-now)
+            self.enqueue(p,dict(type="derby",event="joined",bugs=True,area=area,round=d["round"],wait=wait))
+            if d["started"]:
+                self.enqueue(p,dict(type="derby",event="go",round=d["round"],area=area,count=len(scores),wait=wait))
+                n=scores[p.id]
+                self.enqueue(p,dict(type="derby",event="score",round=d["round"],count=len(scores),
+                                    score=n,rank=1+sum(v>n for v in scores.values())))
 
         async def send():
             while True:
@@ -824,7 +855,11 @@ class Service:
                     elif data.get("type")=="hunt":
                         self.hunt(room,p,data)
                     elif data.get("type") == "move":
-                        self.move(p, data)
+                        d=room.derbies.get(p.state["area"])
+                        if d and d.get("bugs") and p.id in d["scores"]:
+                            self.move(p,data,bug_round=True)
+                        else:
+                            self.move(p,data)
                     elif data.get("type") == "chat":
                         self.chat(room, p, data)
                     elif data.get("type") == "ping":
@@ -839,6 +874,7 @@ class Service:
             with suppress(asyncio.CancelledError, ConnectionError, asyncio.TimeoutError):
                 await writer
             p.ws = None
+            p.expires = time.monotonic() + RECONNECT_SECONDS
             self.update_derbies(room,time.monotonic())
             for h in room.hunts.values():
                 h["players"].discard(p.id)
@@ -846,7 +882,6 @@ class Service:
             p.audio.clear()
             p.listening = False
             p.state["visible"] = False
-            p.expires = time.monotonic() + RECONNECT_SECONDS
             self.broadcast(room, dict(type="disconnected", player=p.id))
         return ws
 
@@ -912,7 +947,7 @@ def make_app():
     app = web.Application(client_max_size=4096, middlewares=[limits])
     app[SERVICE] = service
     async def health(request):
-        return web.json_response(dict(ok=True, protocol=PROTOCOL, single_treasure=True, bugs=1,barks=1,bomb=1,derby=1))
+        return web.json_response(dict(ok=True, protocol=PROTOCOL, single_treasure=True, bug_resume=1, bugs=1,barks=1,bomb=1,derby=1))
     app.router.add_get("/health", health)
     app.router.add_get("/v1/rooms", service.list_rooms)
     app.router.add_post("/v1/rooms", service.create)
